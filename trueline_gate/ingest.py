@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, asdict, field
 from datetime import date, datetime
 from pathlib import Path
@@ -130,6 +131,7 @@ def ingest(vault: Path, out: Path, level: str = "L3") -> dict:
     allowed = LEVEL_SOURCES[level]
     docs: list[Doc] = []
     skipped: dict[str, list[str]] = {}
+    unsupported: Counter[str] = Counter()
     for root, dirs, files in os.walk(vault):
         descend = []
         for name in sorted(dirs):
@@ -147,7 +149,9 @@ def ingest(vault: Path, out: Path, level: str = "L3") -> dict:
         dirs[:] = descend
         for name in sorted(files):
             p = Path(root) / name
-            if p.suffix.lower() not in SUFFIXES:
+            suffix = p.suffix.lower()
+            if suffix not in SUFFIXES:
+                unsupported[suffix or "(no extension)"] += 1
                 continue
             rel = p.relative_to(vault)
             raw, status = extract(p)
@@ -206,8 +210,20 @@ def ingest(vault: Path, out: Path, level: str = "L3") -> dict:
         else:
             print(f"skipped {len(files)} file(s) ({status}): {', '.join(files[:3])}"
                   + (" ..." if len(files) > 3 else ""), file=sys.stderr)
+    skipped_counts = {k: len(v) for k, v in skipped.items()}
+    if unsupported:
+        count = sum(unsupported.values())
+        if count == 1:
+            extension = next(iter(unsupported))
+            print(f"skipped 1 file with an extension trueline does not read: {extension}",
+                  file=sys.stderr)
+        else:
+            extensions = ", ".join(f"{suffix} ({n})" for suffix, n in sorted(unsupported.items()))
+            print(f"skipped {count} files with extensions trueline does not read: {extensions}",
+                  file=sys.stderr)
+        skipped_counts["unsupported"] = count
     return {"documents": len(docs), "out": str(out / "documents.jsonl"),
-            "skipped": {k: len(v) for k, v in skipped.items()}}
+            "skipped": skipped_counts}
 
 
 def main() -> None:

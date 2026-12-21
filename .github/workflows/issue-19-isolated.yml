@@ -1,0 +1,114 @@
+name: Issue 19 isolated core verification
+
+on:
+  push:
+    branches:
+      - verify/19-isolated
+
+permissions: {}
+
+jobs:
+  verify:
+    if: ${{ github.repository == 'parrvchhibber54-source/trueline' && github.event.deleted == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AUDITED_BASE: 05cea6ed73b723b03320e0e9cb74fdc445857b91
+      PYTHON_IMAGE: docker.io/library/python@sha256:1e779b7cd34cfa31225685e16e8a09af62eebdc4901ad95e9858c4764338b596
+    steps:
+      - name: Verify and stage exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/issue-19"
+          mkdir -p "$stage"/{git,source,inputs}
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          git -C "$stage/git" init --quiet
+          git -C "$stage/git" -c credential.helper= fetch --quiet --no-tags --depth=2 \
+            https://github.com/parrvchhibber54-source/trueline.git "$GITHUB_SHA"
+          test "$(git -C "$stage/git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git -C "$stage/git" show -s --format=%P "$GITHUB_SHA")" = "$AUDITED_BASE"
+          expected="$(printf '%s\n' \
+            .github/workflows/contribution-guard-comment.yml \
+            .github/workflows/contribution-guard.yml \
+            .github/workflows/issue-19-isolated.yml \
+            .github/workflows/release.yml \
+            .github/workflows/retrieval-gate.yml \
+            .github/workflows/test.yml \
+            CHANGELOG.md tests/test_extract.py trueline_gate/ingest.py | LC_ALL=C sort)"
+          actual="$(git -C "$stage/git" diff --name-only --no-renames "$AUDITED_BASE" "$GITHUB_SHA" | LC_ALL=C sort)"
+          test "$actual" = "$expected"
+          test "$(git -C "$stage/git" ls-tree -r --name-only "$GITHUB_SHA" .github/workflows)" = ".github/workflows/issue-19-isolated.yml"
+          if git -C "$stage/git" ls-tree -r "$AUDITED_BASE" | grep -E '^(120000|160000) '; then
+            echo "Unexpected symlink or submodule"; exit 1
+          fi
+          git -C "$stage/git" archive "$AUDITED_BASE" | tar -xf - -C "$stage/source"
+          cp "$stage/source/trueline_gate/ingest.py" "$stage/inputs/original-ingest.py"
+          for path in CHANGELOG.md tests/test_extract.py trueline_gate/ingest.py; do
+            git -C "$stage/git" show "$GITHUB_SHA:$path" > "$stage/source/$path"
+          done
+          (
+            cd "$stage/source"
+            sha256sum --check --strict <<'SHA256'
+          710c5404566be3e0e95dc421bc835744d3608f1fe95c8a5f390ee59a1bffad46  trueline_gate/ingest.py
+          162ba4c3413aee72f4e0e8b39e7aabef4569a822821c4057e2e6b23f8c6f39fc  tests/test_extract.py
+          3e703ea028b5224bbbebfb077c8d73309172025629cbd00f70f371dd1daefe67  CHANGELOG.md
+          SHA256
+          )
+          test ! -e "$stage/source/.git"
+          chmod -R a+rX "$stage/source" "$stage/inputs"
+
+      - name: Fetch pinned official Python image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$PYTHON_IMAGE"
+
+      - name: Reproduce and verify fix in offline unprivileged container
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/issue-19"
+          stop_token="$(cat /proc/sys/kernel/random/uuid)"
+          printf '::stop-commands::%s\n' "$stop_token"
+          trap 'printf "::%s::\n" "$stop_token"' EXIT
+          docker run --rm --pull=never --platform linux/amd64 \
+            --network none --user 65532:65532 \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --memory 4g --cpus 2 --pids-limit 512 \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            --mount "type=bind,src=$stage/source,dst=/source,readonly" \
+            --mount "type=bind,src=$stage/inputs,dst=/inputs,readonly" \
+            --env HOME=/tmp/home --env TMPDIR=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+            --env GIT_CONFIG_NOSYSTEM=1 --env GIT_CONFIG_GLOBAL=/dev/null \
+            --env GIT_TERMINAL_PROMPT=0 \
+            --entrypoint /bin/bash -i "$PYTHON_IMAGE" -se <<'OFFLINE'
+          set -euo pipefail
+          mkdir -p "$HOME" /tmp/baseline /tmp/project
+          chmod 700 "$HOME"
+          python -m venv --without-pip --copies /tmp/venv
+          export PATH="/tmp/venv/bin:$PATH"
+          python --version
+          cp -R /source/. /tmp/baseline/
+          cp -R /source/. /tmp/project/
+          chmod -R u+rwX /tmp/baseline /tmp/project
+          cp /inputs/original-ingest.py /tmp/baseline/trueline_gate/ingest.py
+          cd /tmp/baseline
+          status=0
+          python -m unittest discover -s tests -p test_extract.py -v > /tmp/baseline.log 2>&1 || status=$?
+          cat /tmp/baseline.log
+          test "$status" = 1
+          test "$(grep -c '^FAIL: ' /tmp/baseline.log)" = 2
+          grep -F 'FAIL: test_ingest_reports_an_unsupported_extension' /tmp/baseline.log
+          grep -F 'FAIL: test_ingest_groups_unsupported_extensions_and_preserves_other_skips' /tmp/baseline.log
+          grep -F 'FAILED (failures=2)' /tmp/baseline.log
+          echo "Expected red baseline confirmed"
+          cd /tmp/project
+          python -m unittest discover -s tests -p test_extract.py -v
+          echo "Focused regression checks passed"
+          make test
+          echo "Core full test suite completed"
+          make demo-gate
+          echo "Demo gate checks passed"
+          OFFLINE
