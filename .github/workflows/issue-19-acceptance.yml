@@ -25,11 +25,11 @@ jobs:
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
           export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
           git -C "$stage/git" init --quiet
-          git -C "$stage/git" -c credential.helper= fetch --quiet --no-tags --depth=3 \
+          git -C "$stage/git" -c credential.helper= fetch --quiet --no-tags --depth=4 \
             https://github.com/parrvchhibber54-source/trueline.git "$GITHUB_SHA"
           test "$(git -C "$stage/git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git -C "$stage/git" show -s --format=%P "$GITHUB_SHA")" = "4221b83a0e9672eb64b441465f79fd0f29c95605"
-          test "$(git -C "$stage/git" rev-parse "$GITHUB_SHA~2")" = "$AUDITED_BASE"
+          test "$(git -C "$stage/git" show -s --format=%P "$GITHUB_SHA")" = "db6f4e308815ba1bfc7d4c9ed4066b8aa9340b6a"
+          test "$(git -C "$stage/git" rev-parse "$GITHUB_SHA~3")" = "$AUDITED_BASE"
           expected="$(printf '%s\n' \
             .github/workflows/contribution-guard-comment.yml \
             .github/workflows/contribution-guard.yml \
@@ -87,6 +87,7 @@ jobs:
             --env HOME=/tmp/home --env PIP_CONFIG_FILE=/dev/null \
             --env PYTHONDONTWRITEBYTECODE=1 --entrypoint /bin/bash -i "$PYTHON_IMAGE" -se <<'STAGE'
           set -euo pipefail
+          umask 022
           mkdir -p "$HOME" /deps/wheels /deps/published
           chmod 700 "$HOME"
           curl -q --proto '=https' --fail --silent --show-error --retry 2 --max-time 120 \
@@ -213,7 +214,9 @@ jobs:
           PY
           STAGE
           (cd "$stage/deps" && sha256sum --check --strict sha256sums.txt)
-          chmod -R a+rX "$stage/deps"
+          # Files are owned by the same UID used for offline tests; host need not chmod them.
+          chmod 0755 "$stage/deps"
+          printf '%s  %s\n' "00a331126a6670aac80bd602e376a50a03e151c988265ae48af654c71106bf1d" "$stage/deps/sha256sums.txt" | sha256sum --check --strict
 
       - name: Execute full optional suite and repository acceptance offline
         shell: bash
