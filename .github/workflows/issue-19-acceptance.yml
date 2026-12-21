@@ -1,0 +1,254 @@
+name: Issue 19 isolated acceptance verification
+
+on:
+  push:
+    branches:
+      - verify/19-acceptance
+
+permissions: {}
+
+jobs:
+  verify:
+    if: ${{ github.repository == 'parrvchhibber54-source/trueline' && github.event.deleted == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AUDITED_BASE: 05cea6ed73b723b03320e0e9cb74fdc445857b91
+      PYTHON_IMAGE: docker.io/library/python@sha256:1e779b7cd34cfa31225685e16e8a09af62eebdc4901ad95e9858c4764338b596
+    steps:
+      - name: Verify and stage exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/issue-19"
+          mkdir -p "$stage"/{git,source,inputs}
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          git -C "$stage/git" init --quiet
+          git -C "$stage/git" -c credential.helper= fetch --quiet --no-tags --depth=2 \
+            https://github.com/parrvchhibber54-source/trueline.git "$GITHUB_SHA"
+          test "$(git -C "$stage/git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git -C "$stage/git" show -s --format=%P "$GITHUB_SHA")" = "$AUDITED_BASE"
+          expected="$(printf '%s\n' \
+            .github/workflows/contribution-guard-comment.yml \
+            .github/workflows/contribution-guard.yml \
+            .github/workflows/issue-19-acceptance.yml \
+            .github/workflows/release.yml \
+            .github/workflows/retrieval-gate.yml \
+            .github/workflows/test.yml \
+            CHANGELOG.md tests/test_extract.py trueline_gate/ingest.py | LC_ALL=C sort)"
+          actual="$(git -C "$stage/git" diff --name-only --no-renames "$AUDITED_BASE" "$GITHUB_SHA" | LC_ALL=C sort)"
+          test "$actual" = "$expected"
+          test "$(git -C "$stage/git" ls-tree -r --name-only "$GITHUB_SHA" .github/workflows)" = ".github/workflows/issue-19-acceptance.yml"
+          if git -C "$stage/git" ls-tree -r "$AUDITED_BASE" | grep -E '^(120000|160000) '; then
+            echo "Unexpected symlink or submodule"; exit 1
+          fi
+          git -C "$stage/git" archive "$AUDITED_BASE" | tar -xf - -C "$stage/source"
+          mkdir "$stage/deps"
+          chmod 0777 "$stage/deps"
+          for path in CHANGELOG.md tests/test_extract.py trueline_gate/ingest.py; do
+            git -C "$stage/git" show "$GITHUB_SHA:$path" > "$stage/source/$path"
+          done
+          (
+            cd "$stage/source"
+            sha256sum --check --strict <<'SHA256'
+          710c5404566be3e0e95dc421bc835744d3608f1fe95c8a5f390ee59a1bffad46  trueline_gate/ingest.py
+          162ba4c3413aee72f4e0e8b39e7aabef4569a822821c4057e2e6b23f8c6f39fc  tests/test_extract.py
+          3e703ea028b5224bbbebfb077c8d73309172025629cbd00f70f371dd1daefe67  CHANGELOG.md
+          SHA256
+          )
+          test ! -e "$stage/source/.git"
+          chmod -R a+rX "$stage/source" "$stage/inputs"
+
+      - name: Fetch pinned official Python image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$PYTHON_IMAGE"
+
+      - name: Resolve public wheel artifacts and verify them without running repository code
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/issue-19"
+          stop_token="$(cat /proc/sys/kernel/random/uuid)"
+          printf '::stop-commands::%s\n' "$stop_token"
+          trap 'printf "::%s::\n" "$stop_token"' EXIT
+
+          # This container receives only its new dependency output directory, not source.
+          # It has no runner token, environment, host home, or Docker socket.
+          docker run --rm --pull=never --platform linux/amd64 \
+            --network bridge --user 65532:65532 \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --memory 2g --cpus 2 --pids-limit 256 \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            --mount "type=bind,src=$stage/deps,dst=/deps" \
+            --env HOME=/tmp/home --env PIP_CONFIG_FILE=/dev/null \
+            --env PYTHONDONTWRITEBYTECODE=1 --entrypoint /bin/bash -i "$PYTHON_IMAGE" -se <<'STAGE'
+          set -euo pipefail
+          mkdir -p "$HOME" /deps/wheels /deps/published
+          chmod 700 "$HOME"
+          curl -q --proto '=https' --fail --silent --show-error --retry 2 --max-time 120 \
+            --output /deps/wheels/pip-26.3-py3-none-any.whl \
+            'https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl'
+          printf '%s  %s\n' 'f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13' \
+            /deps/wheels/pip-26.3-py3-none-any.whl | sha256sum --check --strict
+          export PYTHONPATH=/deps/wheels/pip-26.3-py3-none-any.whl
+          download() {
+            python -B -m pip --isolated --disable-pip-version-check --no-cache-dir --no-input \
+              --keyring-provider disabled download --index-url https://pypi.org/simple \
+              --only-binary=:all: "$@"
+          }
+          # No source distributions, installation, package imports, or native compilation.
+          download --dest /deps/wheels 'setuptools>=77' wheel 'pypdf>=4.0' 'mcp>=1.0' 'numpy>=1.26'
+          # The live index lookup from the acceptance suite, performed in the download-only stage.
+          download --no-deps --dest /deps/published trueline-gate
+          unset PYTHONPATH
+          python -I -S -B - <<'PY'
+          import email
+          import hashlib
+          import json
+          import re
+          import stat
+          import urllib.parse
+          import urllib.request
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          root = Path("/deps")
+          lock = []
+          index = []
+          packages = []
+          names = set()
+          checksums = []
+          for folder in ("wheels", "published"):
+              for path in sorted((root / folder).iterdir()):
+                  assert path.is_file() and not path.is_symlink() and path.suffix == ".whl", path.name
+                  with path.open("rb") as f:
+                      digest = hashlib.file_digest(f, "sha256").hexdigest()
+                  with zipfile.ZipFile(path) as z:
+                      infos = z.infolist()
+                      filenames = [i.filename for i in infos]
+                      assert len(filenames) == len(set(filenames)), path.name
+                      assert sum(i.file_size for i in infos) < 512 * 1024 * 1024, path.name
+                      for info in infos:
+                          p = PurePosixPath(info.filename)
+                          assert not p.is_absolute() and ".." not in p.parts and "\\" not in info.filename, info.filename
+                          assert not stat.S_ISLNK(info.external_attr >> 16), info.filename
+                          assert p.name not in {"sitecustomize.py", "usercustomize.py"}, info.filename
+                      metadata = [n for n in filenames if n.endswith(".dist-info/METADATA")]
+                      assert len(metadata) == 1, path.name
+                      msg = email.message_from_bytes(z.read(metadata[0]))
+                      name = re.sub(r"[-_.]+", "-", msg["Name"]).lower()
+                      version = msg["Version"]
+                      assert re.fullmatch(r"[a-z0-9][a-z0-9-]*", name), name
+                      assert re.fullmatch(r"[A-Za-z0-9.!+_-]+", version), version
+                      for entry in filenames:
+                          if entry.endswith(".pth"):
+                              assert name == "setuptools" and entry == "distutils-precedence.pth", entry
+                              content = z.read(entry).decode()
+                              # Expected bundled setuptools shim; print it so it can be reviewed.
+                              assert "_distutils_hack" in content and "add_shim" in content, content
+                              print("Documented setuptools startup hook:", repr(content))
+                      assert z.testzip() is None, path.name
+                  url = "https://pypi.org/pypi/" + urllib.parse.quote(name, safe="") + "/" + urllib.parse.quote(version, safe="") + "/json"
+                  with urllib.request.urlopen(url, timeout=30) as r:
+                      metadata = json.load(r)
+                  matches = [a for a in metadata["urls"] if a["filename"] == path.name]
+                  assert len(matches) == 1, (name, path.name)
+                  artifact = matches[0]
+                  assert artifact["digests"]["sha256"] == digest and artifact["size"] == path.stat().st_size
+                  assert not artifact["yanked"] and artifact["packagetype"] == "bdist_wheel"
+                  assert urllib.parse.urlparse(artifact["url"]).hostname == "files.pythonhosted.org"
+                  vulnerabilities = metadata.get("vulnerabilities")
+                  assert vulnerabilities == [], (name, version, vulnerabilities)
+                  assert name not in names, name
+                  names.add(name)
+                  packages.append({"package": {"name": name, "ecosystem": "PyPI"}, "version": version})
+                  checksums.append(f"{digest}  {folder}/{path.name}")
+                  row = f"{name}=={version} --hash=sha256:{digest} # {path.name}"
+                  (lock if folder == "wheels" else index).append(row)
+                  print(f"Verified official wheel: {folder}/{path.name} sha256={digest}")
+          assert {"pip", "setuptools", "wheel", "numpy", "pypdf", "mcp", "trueline-gate"} <= names
+          assert len(index) == 1 and index[0].startswith("trueline-gate=="), index
+          (root / "requirements.txt").write_text("\n".join(sorted(lock)) + "\n")
+          (root / "sha256sums.txt").write_text("\n".join(checksums) + "\n")
+          (root / "published.txt").write_text(index[0] + "\n")
+          print("Wheel lock (dependencies):")
+          print((root / "requirements.txt").read_text())
+          print("Actual PyPI index lookup passed:", index[0])
+          # Secondary advisory source. PyPI exact-release advisory checks above are mandatory.
+          req = urllib.request.Request("https://api.osv.dev/v1/querybatch",
+                                       data=json.dumps({"queries": packages}).encode(),
+                                       headers={"Content-Type": "application/json"})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  result = json.load(r)
+          except (OSError, ValueError) as error:
+              print("OSV secondary lookup unavailable:", type(error).__name__)
+          else:
+              assert len(result["results"]) == len(packages)
+              affected = [(package, entry["vulns"]) for package, entry in zip(packages, result["results"])
+                          if entry.get("vulns")]
+              assert not affected, affected
+              print("OSV: zero matching advisories for", len(packages), "exact versions")
+          PY
+          STAGE
+          (cd "$stage/deps" && sha256sum --check --strict sha256sums.txt)
+          chmod -R a+rX "$stage/deps"
+
+      - name: Execute full optional suite and repository acceptance offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/issue-19"
+          stop_token="$(cat /proc/sys/kernel/random/uuid)"
+          printf '::stop-commands::%s\n' "$stop_token"
+          trap 'printf "::%s::\n" "$stop_token"' EXIT
+          docker run --rm --pull=never --platform linux/amd64 \
+            --network none --user 65532:65532 \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --memory 4g --cpus 2 --pids-limit 512 \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=3g \
+            --mount "type=bind,src=$stage/source,dst=/source,readonly" \
+            --mount "type=bind,src=$stage/deps,dst=/deps,readonly" \
+            --env HOME=/tmp/home --env TMPDIR=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+            --env GIT_CONFIG_NOSYSTEM=1 --env GIT_CONFIG_GLOBAL=/dev/null \
+            --env GIT_TERMINAL_PROMPT=0 --env PIP_CONFIG_FILE=/dev/null \
+            --env PIP_NO_INDEX=1 --env 'PIP_FIND_LINKS=/deps/wheels /deps/published' \
+            --env PIP_ONLY_BINARY=:all: --env PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            --env PIP_NO_CACHE_DIR=1 --env PIP_NO_INPUT=1 --env PIP_KEYRING_PROVIDER=disabled \
+            --entrypoint /bin/bash -i "$PYTHON_IMAGE" -se <<'OFFLINE'
+          set -euo pipefail
+          mkdir -p "$HOME" /tmp/project /tmp/acceptance
+          chmod 700 "$HOME"
+          (cd /deps && sha256sum --check --strict sha256sums.txt)
+          cp -R /source/. /tmp/project/
+          cp -R /source/. /tmp/acceptance/
+          chmod -R u+rwX /tmp/project /tmp/acceptance
+          python -m venv --without-pip --copies /tmp/venv
+          export PATH="/tmp/venv/bin:$PATH"
+          python --version
+          PYTHONPATH=/deps/wheels/pip-26.3-py3-none-any.whl \
+            python -B -m pip --isolated --disable-pip-version-check --no-cache-dir install \
+            --no-index --find-links=/deps/wheels --only-binary=:all: --require-hashes \
+            --requirement /deps/requirements.txt
+          cd /tmp/project
+          python -m pip --isolated --disable-pip-version-check --no-cache-dir install \
+            --no-index --no-build-isolation --no-deps .
+          python -m pip --isolated --disable-pip-version-check check
+          python - <<'PY'
+          from importlib.metadata import version
+          import mcp, numpy, pypdf
+          for name in ("trueline-gate", "mcp", "numpy", "pypdf"):
+              print(name, version(name))
+          PY
+          python -m unittest discover -s tests -p test_extract.py -v
+          make test
+          make demo-gate
+          cd /tmp/acceptance
+          # The unmodified acceptance code creates its own virtualenv and resolves
+          # from the independently verified local wheelhouse; no network is possible.
+          # The public index probe was also executed against PyPI in the previous step.
+          make acceptance
+          OFFLINE

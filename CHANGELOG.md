@@ -7,6 +7,11 @@ fixtures. A figure whose corpus is not one of those does not belong here.
 
 ## Unreleased
 
+### Unsupported file extensions
+
+Ingestion now reports files it cannot read by extension and includes their total in the
+`unsupported` entry of the skipped-file summary, rather than silently dropping them. #19.
+
 ### CI runs on Windows now, and the corpus digest no longer depends on the OS
 
 The test matrix gains a `windows-latest` job on Python 3.11; acceptance stays on Ubuntu because it drives `make`. Making that job pass took four fixes that also matter outside CI. Tests and tools ran the extensionless `trueline` script directly, which Windows cannot execute, so they now run it through the interpreter. `git show` was handed a backslash path on Windows and found nothing, so the ref path is POSIX now. Ingest walked directories in filesystem order and wrote `documents.jsonl` with the OS line ending, and because the corpus digest is a hash of that file and the digest seeds question generation, the same corpus produced different questions on Windows; ingest now sorts the walk, normalizes line endings and paths, and writes LF on every OS. BM25 ordering and lexical sentence choice also round near-tied scores, so a different libm cannot flip a tie. No number in the README or the fixtures moved: the Ubuntu results are unchanged. #21.

@@ -1,16 +1,19 @@
 """Extraction has to work on what people actually keep, and fail loudly when it cannot."""
 from __future__ import annotations
 
+import io
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from trueline_gate import extract as ex  # noqa: E402
+from trueline_gate.ingest import ingest  # noqa: E402
 
 
 class ExtractTest(unittest.TestCase):
@@ -68,6 +71,57 @@ class ExtractTest(unittest.TestCase):
         p = self.dir / "d.xyz"
         p.write_text("hello")
         self.assertEqual(ex.extract(p), ("", "error:unsupported"))
+
+    def test_ingest_reports_an_unsupported_extension(self) -> None:
+        vault = self.dir / "notes"
+        vault.mkdir()
+        (vault / "note.md").write_text("a note about the jetty", encoding="utf-8")
+        (vault / "export.csv").write_text("name,qty\nbolt,3\n", encoding="utf-8")
+        errors = io.StringIO()
+
+        with redirect_stderr(errors):
+            summary = ingest(vault, self.dir / "out")
+
+        self.assertEqual(summary["documents"], 1)
+        self.assertEqual(summary["skipped"], {"unsupported": 1})
+        self.assertEqual(errors.getvalue().strip(),
+                         "skipped 1 file with an extension trueline does not read: .csv")
+
+    def test_ingest_groups_unsupported_extensions_and_preserves_other_skips(self) -> None:
+        vault = self.dir / "notes"
+        vault.mkdir()
+        (vault / "nested").mkdir()
+        (vault / "note.MD").write_text("visible", encoding="utf-8")
+        (vault / "first.csv").write_text("one", encoding="utf-8")
+        (vault / "nested" / "second.CSV").write_text("two", encoding="utf-8")
+        (vault / "third.xyz").write_text("three", encoding="utf-8")
+        (vault / "README").write_text("no extension", encoding="utf-8")
+        (vault / "broken.txt").write_bytes(b"\xff")
+        errors = io.StringIO()
+
+        with redirect_stderr(errors):
+            summary = ingest(vault, self.dir / "out")
+
+        self.assertEqual(summary["documents"], 1)
+        self.assertEqual(summary["skipped"], {"encoding": 1, "unsupported": 4})
+        self.assertIn("skipped 1 file(s) (encoding): broken.txt", errors.getvalue())
+        self.assertIn("skipped 4 files with extensions trueline does not read: "
+                      "(no extension) (1), .csv (2), .xyz (1)", errors.getvalue())
+        self.assertNotIn("first.csv", errors.getvalue())
+        self.assertNotIn("second.CSV", errors.getvalue())
+
+    def test_ingest_with_only_supported_files_has_no_unsupported_skip(self) -> None:
+        vault = self.dir / "notes"
+        vault.mkdir()
+        (vault / "note.md").write_text("visible", encoding="utf-8")
+        errors = io.StringIO()
+
+        with redirect_stderr(errors):
+            summary = ingest(vault, self.dir / "out")
+
+        self.assertEqual(summary["documents"], 1)
+        self.assertEqual(summary["skipped"], {})
+        self.assertEqual(errors.getvalue(), "")
 
 
 if __name__ == "__main__":
