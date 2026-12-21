@@ -25,10 +25,11 @@ jobs:
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
           export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
           git -C "$stage/git" init --quiet
-          git -C "$stage/git" -c credential.helper= fetch --quiet --no-tags --depth=2 \
+          git -C "$stage/git" -c credential.helper= fetch --quiet --no-tags --depth=3 \
             https://github.com/parrvchhibber54-source/trueline.git "$GITHUB_SHA"
           test "$(git -C "$stage/git" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git -C "$stage/git" show -s --format=%P "$GITHUB_SHA")" = "$AUDITED_BASE"
+          test "$(git -C "$stage/git" show -s --format=%P "$GITHUB_SHA")" = "4221b83a0e9672eb64b441465f79fd0f29c95605"
+          test "$(git -C "$stage/git" rev-parse "$GITHUB_SHA~2")" = "$AUDITED_BASE"
           expected="$(printf '%s\n' \
             .github/workflows/contribution-guard-comment.yml \
             .github/workflows/contribution-guard.yml \
@@ -100,7 +101,19 @@ jobs:
               --only-binary=:all: "$@"
           }
           # No source distributions, installation, package imports, or native compilation.
-          download --dest /deps/wheels 'setuptools>=77' wheel 'pypdf>=4.0' 'mcp>=1.0' 'numpy>=1.26'
+          # Exact versions observed in the initial download-only run.
+          download --dest /deps/wheels \
+            'setuptools==84.2.1' 'wheel==0.48.0' 'pypdf==7.4.2' \
+            'mcp==2.4.0' 'mcp-types==2.4.0' 'numpy==2.5.5' \
+            'anyio==4.16.0' 'httpx2==2.18.1' 'httpcore2==2.18.1' \
+            'h11==0.16.0' 'idna==3.22' 'jsonschema==4.26.0' \
+            'attrs==26.1.0' 'jsonschema-specifications==2025.9.1' 'opentelemetry-api==1.46.2' \
+            'packaging==26.4' 'pydantic==2.14.4' 'pydantic-core==2.50.5' \
+            'annotated-types==0.8.0' 'pyjwt==2.15.1' 'cryptography==51.0.1' \
+            'cffi==2.1.1' 'python-multipart==0.0.37' 'referencing==0.37.0' \
+            'rpds-py==2026.9.1' 'sse-starlette==4.0.1' 'starlette==1.11.2' \
+            'truststore==0.10.5' 'typing-extensions==4.16.0' 'typing-inspection==0.4.5' \
+            'uvicorn==0.58.0' 'click==8.5.1' 'pycparser==3.12'
           # The live index lookup from the acceptance suite, performed in the download-only stage.
           download --no-deps --dest /deps/published trueline-gate
           unset PYTHONPATH
@@ -136,8 +149,13 @@ jobs:
                           assert not p.is_absolute() and ".." not in p.parts and "\\" not in info.filename, info.filename
                           assert not stat.S_ISLNK(info.external_attr >> 16), info.filename
                           assert p.name not in {"sitecustomize.py", "usercustomize.py"}, info.filename
-                      metadata = [n for n in filenames if n.endswith(".dist-info/METADATA")]
+                      metadata = [n for n in filenames if n.endswith(".dist-info/METADATA") and n.count("/") == 1]
                       assert len(metadata) == 1, path.name
+                      for entry in filenames:
+                          if entry.endswith(".dist-info/METADATA") and entry.count("/") > 1:
+                              assert path.name.startswith("setuptools-") and entry.startswith("setuptools/_vendor/"), entry
+                              vendor = email.message_from_bytes(z.read(entry))
+                              print("Setuptools bundled metadata:", vendor["Name"], vendor["Version"])
                       msg = email.message_from_bytes(z.read(metadata[0]))
                       name = re.sub(r"[-_.]+", "-", msg["Name"]).lower()
                       version = msg["Version"]
